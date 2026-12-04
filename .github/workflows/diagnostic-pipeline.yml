@@ -1,0 +1,40 @@
+name: Windows pipeline diagnostic
+on:
+  push:
+    branches: [diag/windows-pipeline-timeout]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
+        with:
+          msystem: CLANG64
+          path-type: inherit
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-compiler-rt
+            mingw-w64-clang-x86_64-zlib
+            mingw-w64-clang-x86_64-python
+            mingw-w64-clang-x86_64-ccache
+            make git zip
+      - name: Create protected temp root
+        shell: pwsh
+        run: |
+          $root = & scripts/ci/new-protected-temp-root.ps1 -Prefix 'cbm-ci-tmp-' -ProtectDir (Join-Path $env:GITHUB_WORKSPACE "build\c")
+          "CBM_CI_TEMP_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build and repeat the suspected test
+        shell: msys2 {0}
+        run: |
+          export TEMP="$(cygpath -m "$CBM_CI_TEMP_ROOT")"
+          export TMP="$TEMP"
+          export TMPDIR="$(cygpath -u "$CBM_CI_TEMP_ROOT")"
+          export CBM_TEST_ONLY='pipeline:pipeline_docstring_java_method'
+          scripts/test.sh --suites pipeline CC=clang CXX=clang++
+          for iteration in $(seq 1 10); do
+            echo "Targeted iteration $iteration"
+            timeout 90s build/c/test-runner pipeline
+          done

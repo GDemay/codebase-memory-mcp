@@ -6219,6 +6219,155 @@ TEST(parallel_php_same_namespace_property_type_without_use) {
     PASS();
 }
 
+/* An explicit `use` statement wins over a same-namespace class of the same
+ * short name. Without filtering imported short names out of the same-namespace
+ * pick, lookup_type_with_project's short-name step picks the namespace sibling
+ * by file-path proximity. */
+TEST(parallel_php_use_overrides_same_namespace_class) {
+    static const struct {
+        const char *rel;
+        const char *src;
+    } k_files[] = {
+        {"app/Services/Payment/Client.php",
+         "<?php\nnamespace App\\Services\\Payment;\n\nclass Client {\n"
+         "    public function send() { return 1; }\n}\n"},
+        {"app/Services/Shipping/Client.php",
+         "<?php\nnamespace App\\Services\\Shipping;\n\nclass Client {\n"
+         "    public function send() { return 2; }\n}\n"},
+        {"app/Services/Payment/Checkout.php",
+         "<?php\nnamespace App\\Services\\Payment;\n\n"
+         "use App\\Services\\Shipping\\Client;\n\n"
+         "class Checkout {\n"
+         "    private Client $c;\n"
+         "    public function run() { $this->c->send(); }\n}\n"},
+    };
+    enum { N_FILES = 3 };
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_phpusewins_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char paths[N_FILES][512];
+    cbm_file_info_t files[N_FILES];
+    memset(files, 0, sizeof(files));
+    for (int i = 0; i < N_FILES; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, k_files[i].rel);
+        char dir[512];
+        snprintf(dir, sizeof(dir), "%s", paths[i]);
+        *strrchr(dir, '/') = '\0';
+        cbm_mkdir_p(dir, 0755);
+        if (th_write_file(paths[i], k_files[i].src) != 0) {
+            th_rmtree(tmpdir);
+            FAIL("write failed");
+        }
+        files[i].path = paths[i];
+        files[i].rel_path = (char *)k_files[i].rel;
+        files[i].language = CBM_LANG_PHP;
+    }
+    cbm_gbuf_t *seq = run_sequential_with_lsp_cross_and_mutator("cbm_par_phpusewins", tmpdir, files,
+                                                                N_FILES, NULL, NULL, true);
+    cbm_gbuf_t *par = run_parallel_with_extract_opts_and_mutator(
+        "cbm_par_phpusewins", tmpdir, files, N_FILES, 2, NULL, NULL, NULL, true);
+    int seq_ship = -1;
+    int seq_pay = -1;
+    int par_ship = -1;
+    int par_pay = -1;
+    if (seq) {
+        php_xfile_edge_count_t s = {seq,
+                                    "app/Services/Payment/Checkout.php",
+                                    "app/Services/Shipping/Client.php",
+                                    ".Client.send",
+                                    "php_",
+                                    0,
+                                    0};
+        php_xfile_edge_count_t p = {seq,
+                                    "app/Services/Payment/Checkout.php",
+                                    "app/Services/Payment/Client.php",
+                                    ".Client.send",
+                                    "php_",
+                                    0,
+                                    0};
+        cbm_gbuf_foreach_edge(seq, php_xfile_count_edge, &s);
+        cbm_gbuf_foreach_edge(seq, php_xfile_count_edge, &p);
+        seq_ship = s.with_strategy;
+        seq_pay = p.with_strategy;
+    }
+    if (par) {
+        php_xfile_edge_count_t s = {par,
+                                    "app/Services/Payment/Checkout.php",
+                                    "app/Services/Shipping/Client.php",
+                                    ".Client.send",
+                                    "php_",
+                                    0,
+                                    0};
+        php_xfile_edge_count_t p = {par,
+                                    "app/Services/Payment/Checkout.php",
+                                    "app/Services/Payment/Client.php",
+                                    ".Client.send",
+                                    "php_",
+                                    0,
+                                    0};
+        cbm_gbuf_foreach_edge(par, php_xfile_count_edge, &s);
+        cbm_gbuf_foreach_edge(par, php_xfile_count_edge, &p);
+        par_ship = s.with_strategy;
+        par_pay = p.with_strategy;
+    }
+    cbm_gbuf_free(seq);
+    cbm_gbuf_free(par);
+    th_rmtree(tmpdir);
+    ASSERT_EQ(seq_ship, 1);
+    ASSERT_EQ(seq_pay, 0);
+    ASSERT_EQ(par_ship, 1);
+    ASSERT_EQ(par_pay, 0);
+    PASS();
+}
+
+/* C#, Scala, and Clojure defs live in the same namespace_ht. A PHP caller's
+ * same-namespace selection must include only PHP defs. */
+TEST(parallel_php_same_namespace_ignores_other_language_defs) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "proj.app.Foo.Foo",
+         .short_name = "Foo",
+         .label = "Class",
+         .def_module_qn = "proj.app.Foo",
+         .namespace_name = "App",
+         .lang = CBM_LANG_PHP},
+        {.qualified_name = "proj.app.Peer.Peer",
+         .short_name = "Peer",
+         .label = "Class",
+         .def_module_qn = "proj.app.Peer",
+         .namespace_name = "App",
+         .lang = CBM_LANG_PHP},
+        {.qualified_name = "proj.cs.Foreign.Foreign",
+         .short_name = "Foreign",
+         .label = "Class",
+         .def_module_qn = "proj.cs.Foreign",
+         .namespace_name = "App",
+         .lang = CBM_LANG_CSHARP},
+    };
+    CBMModuleDefIndex *index = cbm_pxc_build_module_def_index(defs, 3);
+    int count = 0;
+    bool succeeded = false;
+    CBMLSPDef *filtered = cbm_pxc_filter_defs_for_file(index, defs, CBM_LANG_PHP, "App",
+                                                       "proj.app.Foo", NULL, 0, &count, &succeeded);
+    bool has_php_peer = false;
+    bool has_csharp = false;
+    for (int i = 0; i < count; i++) {
+        if (strcmp(filtered[i].qualified_name, "proj.app.Peer.Peer") == 0) {
+            has_php_peer = true;
+        }
+        if (strcmp(filtered[i].qualified_name, "proj.cs.Foreign.Foreign") == 0) {
+            has_csharp = true;
+        }
+    }
+    free(filtered);
+    cbm_pxc_free_module_def_index(index);
+    ASSERT_TRUE(succeeded);
+    ASSERT_TRUE(has_php_peer);
+    ASSERT_FALSE(has_csharp);
+    PASS();
+}
+
 /* A fresh PHP external row replaces stale evidence for its exact occurrence,
  * including an older external row, without clearing a real project invocation
  * of the same method at the next occurrence. Test both old-row orders. */
@@ -6335,6 +6484,8 @@ SUITE(parallel) {
     RUN_TEST(parallel_php_lsp_types_imported_project_receivers_issue1186);
     RUN_TEST(parallel_php_lsp_types_imported_project_receivers_unknown_bindings_issue1186);
     RUN_TEST(parallel_php_same_namespace_property_type_without_use);
+    RUN_TEST(parallel_php_use_overrides_same_namespace_class);
+    RUN_TEST(parallel_php_same_namespace_ignores_other_language_defs);
     RUN_TEST(usage_semantic_reference_candidate_trusts_marked_producer);
     RUN_TEST(lsp_bare_segment_skips_preprocessor_spacing);
     RUN_TEST(lsp_resolve_qualified_static_call_normalizes_colons);
